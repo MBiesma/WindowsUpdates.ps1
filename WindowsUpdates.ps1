@@ -7,7 +7,7 @@
     complete process, and reboots the system when an installed update requires it.
 
 .VERSION
-    1.4.7
+    1.4.8
 
 .AUTHOR
     Mark Biesma
@@ -37,7 +37,7 @@ param(
     [string]$LogDirectory = 'C:\PSWindowsUpdate'
 )
 
-$scriptVersion = '1.4.7'
+$scriptVersion = '1.4.8'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $transcriptStarted = $false
@@ -150,18 +150,33 @@ try {
     }
 
     Write-Log 'Starting Windows Update discovery and installation...'
-    Write-Log 'The server will reboot automatically if an installed update requires it.' -Level WARNING
+    Write-Log 'Updates are installed without allowing PSWindowsUpdate to control the reboot.'
 
+    # Do not use -AutoReboot here. On some Windows Server 2019 systems the
+    # PSWindowsUpdate reboot handling can leave powershell.exe alive after the
+    # transcript has ended, causing Task Scheduler result 0x41301.
     Install-WindowsUpdate `
         -MicrosoftUpdate `
         -AcceptAll `
         -Install `
-        -AutoReboot `
+        -IgnoreReboot `
         -Confirm:$false `
         -Verbose `
         -ErrorAction Stop
 
     Write-Log 'Windows Update processing completed successfully.'
+
+    $rebootRequired = Get-WURebootStatus -Silent -ErrorAction Stop
+    if ($rebootRequired) {
+        Write-Log 'A reboot is required. Windows will restart in 60 seconds.' -Level WARNING
+        & shutdown.exe /r /t 60 /d p:2:17 /c "Windows Update Automation Script $scriptVersion completed."
+        if ($LASTEXITCODE -ne 0) {
+            throw "shutdown.exe returned exit code $LASTEXITCODE."
+        }
+    }
+    else {
+        Write-Log 'No reboot is required.'
+    }
 }
 catch {
     $exitCode = 1
