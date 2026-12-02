@@ -9,7 +9,7 @@
     indefinitely because of a hung PSWindowsUpdate process.
 
 .VERSION
-    1.5.0
+    1.5.1
 
 .AUTHOR
     Mark Biesma
@@ -32,7 +32,7 @@ param(
     [int]$UpdateTimeoutHours = 8
 )
 
-$scriptVersion = '1.5.0'
+$scriptVersion = '1.5.1'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $transcriptStarted = $false
@@ -120,8 +120,6 @@ try {
 
     Write-Log "PSWindowsUpdate found: version $($machineModule.Version) at $($machineModule.ModuleBase)"
 
-    # The update cmdlet runs in a disposable worker process. If PSWindowsUpdate
-    # hangs, the parent process can terminate the complete worker process tree.
     $workerContent = @'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -191,17 +189,32 @@ catch {
     Write-Log 'Windows Update worker completed successfully.'
 
     Import-Module $machineModule.Path -Force -ErrorAction Stop
+    Write-Log 'Checking whether Windows has a pending reboot...'
     $rebootRequired = Get-WURebootStatus -Silent -ErrorAction Stop
 
     if ($rebootRequired) {
-        Write-Log 'A reboot is required. Windows will restart in 60 seconds.' -Level WARNING
-        & shutdown.exe /r /t 60 /d p:2:17 /c "Windows Update Automation Script $scriptVersion completed."
-        if ($LASTEXITCODE -ne 0) {
-            throw "shutdown.exe returned exit code $LASTEXITCODE."
+        $rebootDelaySeconds = 60
+        $rebootScheduledFor = (Get-Date).AddSeconds($rebootDelaySeconds)
+        $rebootMessage = "Windows Update Automation Script $scriptVersion completed."
+
+        Write-Log 'Pending reboot status: YES.' -Level WARNING
+        Write-Log ("A reboot will be scheduled for {0} ({1} seconds from now)." -f `
+            $rebootScheduledFor.ToString('yyyy-MM-dd HH:mm:ss'), $rebootDelaySeconds) -Level WARNING
+
+        & shutdown.exe /r /t $rebootDelaySeconds /d p:2:17 /c $rebootMessage
+        $shutdownExitCode = $LASTEXITCODE
+
+        if ($shutdownExitCode -ne 0) {
+            Write-Log "Reboot scheduling failed. shutdown.exe exit code: $shutdownExitCode." -Level ERROR
+            throw "shutdown.exe returned exit code $shutdownExitCode."
         }
+
+        Write-Log ("Reboot scheduled successfully for {0}." -f `
+            $rebootScheduledFor.ToString('yyyy-MM-dd HH:mm:ss')) -Level WARNING
     }
     else {
-        Write-Log 'No reboot is required.'
+        Write-Log 'Pending reboot status: NO.'
+        Write-Log 'No reboot has been scheduled.'
     }
 }
 catch {
