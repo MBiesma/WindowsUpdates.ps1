@@ -3,11 +3,11 @@
     Windows Update Automation Script using PSWindowsUpdate
 
 .DESCRIPTION
-    Automatically installs all available Windows updates,
-    logs the process (including errors), and reboots the system if necessary.
+    Automatically installs all available Windows updates, logs the complete
+    process, and reboots the system automatically if an update requires it.
 
 .VERSION
-    1.4.4
+    1.4.5
 
 .AUTHOR
     Mark Biesma
@@ -16,73 +16,167 @@
     https://github.com/MBiesma/WindowsUpdates.ps1
 
 .DATE
-    2025-06-19
+    2026-12-02
 
 .NOTES
-    === USAGE INSTRUCTIONS ===
+    Intended to run from Windows Task Scheduler as LOCAL SYSTEM with highest
+    privileges. PSWindowsUpdate and NuGet are installed for AllUsers so they
+    remain available to the SYSTEM account.
 
-    1. Save this script as:
-       C:\PSWindowsUpdate\WindowsUpdates.ps1
+    Default script location:
+        C:\PSWindowsUpdate\WindowsUpdates.ps1
 
-    2. Create a new task in Windows Task Scheduler with the following settings:
-
-       - Action:
-         Program/script: powershell.exe
-
-       - Add arguments:
-         -ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File "C:\PSWindowsUpdate\WindowsUpdates.ps1"
-
-    3. Ensure the task is configured to run with highest privileges ("Run with highest privileges").
-
-    4. The script will automatically create a log file in:
-       C:\PSWindowsUpdate
-
+    Default log location:
+        C:\PSWindowsUpdate
 #>
 
-# Only restart with ExecutionPolicy Bypass once
-if (-not $env:SCRIPT_EXEC_POLICY_BYPASS) {
-    Write-Host "Restarting script with ExecutionPolicy Bypass..."
-    $env:SCRIPT_EXEC_POLICY_BYPASS = "1"
-    powershell.exe -ExecutionPolicy Bypass -NoProfile -NoLogo -Command "& { [Environment]::SetEnvironmentVariable('SCRIPT_EXEC_POLICY_BYPASS','1','Process'); & '$($MyInvocation.MyCommand.Path)' }"
-    exit
+#requires -Version 5.1
+#requires -RunAsAdministrator
+
+[CmdletBinding()]
+param(
+    [string]$LogDirectory = 'C:\PSWindowsUpdate'
+)
+
+$scriptVersion = '1.4.5'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$transcriptStarted = $false
+$exitCode = 0
+
+function Write-Log {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Message,
+
+        [ValidateSet('INFO', 'WARNING', 'ERROR')]
+        [string]$Level = 'INFO'
+    )
+
+    Write-Host "[$(Get-Date -Format 'HH:mm:ss')] [$Level] $Message"
 }
-
-# Ensure TLS 1.2 for secure connection to PowerShell Gallery
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-
-# Ensure log directory exists
-$logPath = "C:\PSWindowsUpdate"
-if (-not (Test-Path $logPath)) {
-    New-Item -Path $logPath -ItemType Directory -Force | Out-Null
-}
-
-# Generate timestamped log file name
-$timestamp = Get-Date -Format 'yyyyMMdd_HHmm'
-$logFile = "$logPath\$timestamp-WindowsUpdate.log"
-
-# Start full transcript logging
-Start-Transcript -Path $logFile -Force
 
 try {
-    Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Ensuring NuGet provider is installed..."
-    $null = Get-PackageProvider -Name NuGet -Force -ErrorAction SilentlyContinue
-    if (-not (Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue)) {
-        Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser
+    New-Item -Path $LogDirectory -ItemType Directory -Force | Out-Null
+
+    $logFile = Join-Path $LogDirectory (Get-Date -Format 'yyyyMMdd_HHmmss-WindowsUpdate.log')
+    Start-Transcript -Path $logFile -Force | Out-Null
+    $transcriptStarted = $true
+
+    Write-Log "Windows Update Automation Script version: $scriptVersion"
+    Write-Log "Transcript started: $logFile"
+    Write-Log "Running as: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
+    Write-Log "PowerShell version: $($PSVersionTable.PSVersion)"
+
+    # Required by PowerShell Gallery on Windows PowerShell 5.1.
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+    Write-Log 'Ensuring the NuGet package provider is installed for all users...'
+    $nuGetProvider = Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue |
+        Sort-Object Version -Descending |
+        Select-Object -First 1
+
+    if (-not $nuGetProvider) {
+        Install-PackageProvider `
+            -Name NuGet `
+            -MinimumVersion '2.8.5.201' `
+            -Scope AllUsers `
+            -Force `
+            -Confirm:$false `
+            -ErrorAction Stop | Out-Null
+
+        $nuGetProvider = Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction Stop |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
     }
 
-    Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Ensuring PSWindowsUpdate module is installed..."
-    if (-not (Get-Module -ListAvailable -Name PSWindowsUpdate)) {
-        Install-Module -Name PSWindowsUpdate -Force -Scope CurrentUser
+    if (-not $nuGetProvider) {
+        throw 'NuGet installation completed without error, but the provider cannot be found.'
     }
 
-    Import-Module PSWindowsUpdate -Force
+    Write-Log "NuGet provider available: version $($nuGetProvider.Version)"
 
-    Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Starting Windows Update installation..."
-    Install-WindowsUpdate -AcceptAll -Install -AutoReboot -IgnoreReboot
+    Write-Log 'Checking the PowerShell Gallery repository...'
+    $gallery = Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue
+
+    if (-not $gallery) {
+        Register-PSRepository -Default -ErrorAction Stop
+        $gallery = Get-PSRepository -Name PSGallery -ErrorAction Stop
+    }
+
+    if ($gallery.InstallationPolicy -ne 'Trusted') {
+        Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction Stop
+    }
+
+    Write-Log 'Ensuring the PSWindowsUpdate module is installed for all users...'
+    $module = Get-Module -Name PSWindowsUpdate -ListAvailable |
+        Sort-Object Version -Descending |
+        Select-Object -First 1
+
+    if (-not $module) {
+        Install-Module `
+            -Name PSWindowsUpdate `
+            -Repository PSGallery `
+            -Scope AllUsers `
+            -Force `
+            -AllowClobber `
+            -Confirm:$false `
+            -ErrorAction Stop
+
+        # Update the current process with the machine-wide module path.
+        $machineModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
+        $userModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'User')
+        $env:PSModulePath = @($machineModulePath, $userModulePath) -join ';'
+
+        $module = Get-Module -Name PSWindowsUpdate -ListAvailable |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
+    }
+
+    if (-not $module) {
+        throw 'PSWindowsUpdate installation completed without error, but the module cannot be found.'
+    }
+
+    Write-Log "PSWindowsUpdate found: version $($module.Version) at $($module.ModuleBase)"
+    Import-Module $module.Path -Force -ErrorAction Stop
+
+    $installCommand = Get-Command `
+        -Name Install-WindowsUpdate `
+        -Module PSWindowsUpdate `
+        -ErrorAction SilentlyContinue
+
+    if (-not $installCommand) {
+        throw 'PSWindowsUpdate was imported, but Install-WindowsUpdate is unavailable.'
+    }
+
+    Write-Log 'Starting Windows Update discovery and installation...'
+    Write-Log 'The server will reboot automatically if an installed update requires it.' -Level WARNING
+
+    Install-WindowsUpdate `
+        -MicrosoftUpdate `
+        -AcceptAll `
+        -Install `
+        -AutoReboot `
+        -Confirm:$false `
+        -Verbose `
+        -ErrorAction Stop
+
+    Write-Log 'Windows Update processing completed successfully.'
 }
 catch {
-    Write-Error "[$(Get-Date -Format 'HH:mm:ss')] ERROR: $($_.Exception.Message)"
+    $exitCode = 1
+    Write-Log $_.Exception.Message -Level ERROR
+    Write-Host ($_ | Out-String)
 }
 finally {
-    Stop-Transcript
+    if ($transcriptStarted) {
+        try {
+            Stop-Transcript | Out-Null
+        }
+        catch {
+            # Do not replace the original script result with a transcript error.
+        }
+    }
 }
+
+exit $exitCode
