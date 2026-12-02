@@ -3,11 +3,11 @@
     Windows Update Automation Script using PSWindowsUpdate
 
 .DESCRIPTION
-    Automatically installs all available Windows updates, logs the complete
-    process, and reboots the system automatically if an update requires it.
+    Automatically installs available Microsoft and Windows updates, logs the
+    complete process, and reboots the system when an installed update requires it.
 
 .VERSION
-    1.4.6
+    1.4.7
 
 .AUTHOR
     Mark Biesma
@@ -20,8 +20,7 @@
 
 .NOTES
     Intended to run from Windows Task Scheduler as LOCAL SYSTEM with highest
-    privileges. PSWindowsUpdate and NuGet are installed for AllUsers so they
-    remain available to the SYSTEM account.
+    privileges. NuGet and PSWindowsUpdate are installed for AllUsers.
 
     Default script location:
         C:\PSWindowsUpdate\WindowsUpdates.ps1
@@ -38,7 +37,7 @@ param(
     [string]$LogDirectory = 'C:\PSWindowsUpdate'
 )
 
-$scriptVersion = '1.4.6'
+$scriptVersion = '1.4.7'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $transcriptStarted = $false
@@ -61,9 +60,8 @@ try {
 
     $logFileName = '{0}-WindowsUpdate.log' -f (Get-Date -Format 'yyyyMMdd_HHmmss')
     $logFile = Join-Path -Path $LogDirectory -ChildPath $logFileName
-
-    # Pre-create the exact file so Start-Transcript cannot use a temporary/random name.
     New-Item -Path $logFile -ItemType File -Force | Out-Null
+
     Start-Transcript -LiteralPath $logFile -Append -Force | Out-Null
     $transcriptStarted = $true
 
@@ -72,7 +70,6 @@ try {
     Write-Log "Running as: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
     Write-Log "PowerShell version: $($PSVersionTable.PSVersion)"
 
-    # Required by PowerShell Gallery on Windows PowerShell 5.1.
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
     Write-Log 'Ensuring the NuGet package provider is installed for all users...'
@@ -112,12 +109,15 @@ try {
         Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction Stop
     }
 
-    Write-Log 'Ensuring the PSWindowsUpdate module is installed for all users...'
-    $module = Get-Module -Name PSWindowsUpdate -ListAvailable |
-        Sort-Object Version -Descending |
+    Write-Log 'Ensuring PSWindowsUpdate is installed machine-wide...'
+    $allModules = Get-Module -Name PSWindowsUpdate -ListAvailable |
+        Sort-Object Version -Descending
+
+    $machineModule = $allModules |
+        Where-Object { $_.ModuleBase -like "$env:ProgramFiles\WindowsPowerShell\Modules\*" } |
         Select-Object -First 1
 
-    if (-not $module) {
+    if (-not $machineModule) {
         Install-Module `
             -Name PSWindowsUpdate `
             -Repository PSGallery `
@@ -127,22 +127,18 @@ try {
             -Confirm:$false `
             -ErrorAction Stop
 
-        # Update the current process with the machine-wide module path.
-        $machineModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
-        $userModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'User')
-        $env:PSModulePath = @($machineModulePath, $userModulePath) -join ';'
-
-        $module = Get-Module -Name PSWindowsUpdate -ListAvailable |
+        $machineModule = Get-Module -Name PSWindowsUpdate -ListAvailable |
+            Where-Object { $_.ModuleBase -like "$env:ProgramFiles\WindowsPowerShell\Modules\*" } |
             Sort-Object Version -Descending |
             Select-Object -First 1
     }
 
-    if (-not $module) {
-        throw 'PSWindowsUpdate installation completed without error, but the module cannot be found.'
+    if (-not $machineModule) {
+        throw "PSWindowsUpdate is not available in $env:ProgramFiles\WindowsPowerShell\Modules after installation."
     }
 
-    Write-Log "PSWindowsUpdate found: version $($module.Version) at $($module.ModuleBase)"
-    Import-Module $module.Path -Force -ErrorAction Stop
+    Write-Log "PSWindowsUpdate found: version $($machineModule.Version) at $($machineModule.ModuleBase)"
+    Import-Module $machineModule.Path -Force -ErrorAction Stop
 
     $installCommand = Get-Command `
         -Name Install-WindowsUpdate `
@@ -173,14 +169,27 @@ catch {
     Write-Host ($_ | Out-String)
 }
 finally {
+    # PSWindowsUpdate can leave PowerShell jobs or subscriptions behind.
+    # Stop and remove only resources owned by this scheduled PowerShell process.
+    Get-Job -ErrorAction SilentlyContinue |
+        Stop-Job -ErrorAction SilentlyContinue
+
+    Get-Job -ErrorAction SilentlyContinue |
+        Remove-Job -Force -ErrorAction SilentlyContinue
+
+    Get-EventSubscriber -ErrorAction SilentlyContinue |
+        Unregister-Event -Force -ErrorAction SilentlyContinue
+
     if ($transcriptStarted) {
         try {
             Stop-Transcript | Out-Null
         }
         catch {
-            # Do not replace the original script result with a transcript error.
+            # Preserve the original script result if transcript shutdown fails.
         }
     }
 }
 
-exit $exitCode
+# Terminate the scheduled powershell.exe process explicitly. This prevents
+# Task Scheduler from remaining in state 0x41301 after the script has finished.
+[Environment]::Exit($exitCode)
