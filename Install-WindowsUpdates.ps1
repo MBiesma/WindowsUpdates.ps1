@@ -41,72 +41,58 @@ try {
 
     Write-Host "[3/4] Creating scheduled task '$TaskName'..."
 
+    # Use the native Task Scheduler COM API. This avoids schtasks.exe quoting
+    # issues and XML schema differences between Windows Server versions.
+    $service = New-Object -ComObject 'Schedule.Service'
+    $service.Connect()
+    $rootFolder = $service.GetFolder('\')
+    $taskDefinition = $service.NewTask(0)
+
+    $taskDefinition.RegistrationInfo.Description = "Installs Windows Updates on the last Sunday of every month at $RunAt."
+    $taskDefinition.RegistrationInfo.Author = 'Windows Update Automation'
+
+    # TASK_TRIGGER_MONTHLYDOW = 5
+    $trigger = $taskDefinition.Triggers.Create(5)
+    $trigger.Enabled = $true
+    $trigger.DaysOfWeek = 1       # Sunday
+    $trigger.WeeksOfMonth = 16    # Last week
+    $trigger.MonthsOfYear = 4095  # January through December
+
     $hour, $minute = $RunAt.Split(':')
-    $startBoundary = '{0:yyyy-MM-dd}T{1}:{2}:00' -f (Get-Date), $hour, $minute
-    $escapedScriptPath = [Security.SecurityElement]::Escape($scriptPath)
+    $startDate = Get-Date -Hour ([int]$hour) -Minute ([int]$minute) -Second 0
+    $trigger.StartBoundary = $startDate.ToString('yyyy-MM-ddTHH:mm:ss')
 
-    # Task Scheduler XML is used because it supports the last Sunday of each month
-    # without the command-line quoting issues of schtasks.exe.
-    $taskXml = @"
-<?xml version="1.0" encoding="UTF-8"?>
-<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>Installs Windows Updates on the last Sunday of every month at $RunAt.</Description>
-  </RegistrationInfo>
-  <Triggers>
-    <CalendarTrigger>
-      <StartBoundary>$startBoundary</StartBoundary>
-      <Enabled>true</Enabled>
-      <ScheduleByMonthDayOfWeek>
-        <Weeks>
-          <Week>5</Week>
-        </Weeks>
-        <DaysOfWeek>
-          <Sunday />
-        </DaysOfWeek>
-        <Months>
-          <January /><February /><March /><April /><May /><June />
-          <July /><August /><September /><October /><November /><December />
-        </Months>
-      </ScheduleByMonthDayOfWeek>
-    </CalendarTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
-      <UserId>S-1-5-18</UserId>
-      <LogonType>ServiceAccount</LogonType>
-      <RunLevel>HighestAvailable</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>true</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
-    <IdleSettings>
-      <StopOnIdleEnd>false</StopOnIdleEnd>
-      <RestartOnIdle>false</RestartOnIdle>
-    </IdleSettings>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
-    <RunOnlyIfIdle>false</RunOnlyIfIdle>
-    <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT8H</ExecutionTimeLimit>
-    <Priority>7</Priority>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>powershell.exe</Command>
-      <Arguments>-ExecutionPolicy Bypass -NoProfile -NonInteractive -WindowStyle Hidden -File &quot;$escapedScriptPath&quot;</Arguments>
-    </Exec>
-  </Actions>
-</Task>
-"@
+    # Run as Local SYSTEM with highest privileges.
+    $taskDefinition.Principal.UserId = 'SYSTEM'
+    $taskDefinition.Principal.LogonType = 5 # TASK_LOGON_SERVICE_ACCOUNT
+    $taskDefinition.Principal.RunLevel = 1  # TASK_RUNLEVEL_HIGHEST
 
-    Register-ScheduledTask -TaskName $TaskName -Xml $taskXml -Force | Out-Null
+    $settings = $taskDefinition.Settings
+    $settings.Enabled = $true
+    $settings.StartWhenAvailable = $true
+    $settings.AllowDemandStart = $true
+    $settings.DisallowStartIfOnBatteries = $false
+    $settings.StopIfGoingOnBatteries = $false
+    $settings.RunOnlyIfNetworkAvailable = $true
+    $settings.MultipleInstances = 2 # Ignore a new start if already running
+    $settings.ExecutionTimeLimit = 'PT8H'
+
+    # TASK_ACTION_EXEC = 0
+    $action = $taskDefinition.Actions.Create(0)
+    $action.Path = 'powershell.exe'
+    $action.Arguments = '-ExecutionPolicy Bypass -NoProfile -NonInteractive -WindowStyle Hidden -File "{0}"' -f $scriptPath
+    $action.WorkingDirectory = $InstallDirectory
+
+    # TASK_CREATE_OR_UPDATE = 6, TASK_LOGON_SERVICE_ACCOUNT = 5
+    $null = $rootFolder.RegisterTaskDefinition(
+        $TaskName,
+        $taskDefinition,
+        6,
+        'SYSTEM',
+        $null,
+        5,
+        $null
+    )
 
     Write-Host '[4/4] Verifying installation...'
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
@@ -122,6 +108,7 @@ try {
     Write-Host "Next run      : $($taskInfo.NextRunTime)"
 
     if ($RunNow) {
+        Write-Host ''
         Write-Warning 'The Windows Update task will now start. The system may reboot automatically.'
         Start-ScheduledTask -TaskName $TaskName
         Write-Host 'The scheduled task has been started.' -ForegroundColor Green
