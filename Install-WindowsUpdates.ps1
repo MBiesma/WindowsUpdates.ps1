@@ -48,7 +48,7 @@ try {
     # Task Scheduler XML is used because it supports the last Sunday of each month
     # without the command-line quoting issues of schtasks.exe.
     $taskXml = @"
-<?xml version="1.0" encoding="UTF-16"?>
+<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>Installs Windows Updates on the last Sunday of every month at $RunAt.</Description>
@@ -59,7 +59,7 @@ try {
       <Enabled>true</Enabled>
       <ScheduleByMonthDayOfWeek>
         <Weeks>
-          <Week>Last</Week>
+          <Week>5</Week>
         </Weeks>
         <DaysOfWeek>
           <Sunday />
