@@ -7,7 +7,7 @@
     process, and reboots the system automatically if an update requires it.
 
 .VERSION
-    1.4.5
+    1.4.6
 
 .AUTHOR
     Mark Biesma
@@ -38,7 +38,7 @@ param(
     [string]$LogDirectory = 'C:\PSWindowsUpdate'
 )
 
-$scriptVersion = '1.4.5'
+$scriptVersion = '1.4.6'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $transcriptStarted = $false
@@ -59,8 +59,12 @@ function Write-Log {
 try {
     New-Item -Path $LogDirectory -ItemType Directory -Force | Out-Null
 
-    $logFile = Join-Path $LogDirectory (Get-Date -Format 'yyyyMMdd_HHmmss-WindowsUpdate.log')
-    Start-Transcript -Path $logFile -Force | Out-Null
+    $logFileName = '{0}-WindowsUpdate.log' -f (Get-Date -Format 'yyyyMMdd_HHmmss')
+    $logFile = Join-Path -Path $LogDirectory -ChildPath $logFileName
+
+    # Pre-create the exact file so Start-Transcript cannot use a temporary/random name.
+    New-Item -Path $logFile -ItemType File -Force | Out-Null
+    Start-Transcript -LiteralPath $logFile -Append -Force | Out-Null
     $transcriptStarted = $true
 
     Write-Log "Windows Update Automation Script version: $scriptVersion"
