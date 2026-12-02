@@ -4,11 +4,19 @@
 
 .DESCRIPTION
     Searches for available Microsoft and Windows updates, installs updates only
-    when applicable updates are found, writes one timestamped transcript log,
+    when applicable updates are found, writes one timestamped log file,
     checks for a pending reboot, and schedules a reboot when required.
 
+    Logging is done by the script itself: every Write-Log line is appended
+    directly to the log file, and the output of the PSWindowsUpdate cmdlets
+    (verbose, warning, error and result output) is captured and written to the
+    same log file. Start-Transcript is intentionally not used, because in
+    Windows PowerShell 5.1 the PSWindowsUpdate cmdlets end the running
+    transcript, which caused everything after the update search to be missing
+    from the log file.
+
 .VERSION
-    1.5.2
+    1.6.0
 
 .AUTHOR
     Mark Biesma
@@ -18,6 +26,13 @@
 
 .DATE
     2026-12-02
+
+.NOTES
+    1.6.0  Replaced Start-Transcript by direct file logging so the complete run
+           is logged. Output of PSWindowsUpdate, Install-Module,
+           Install-PackageProvider and shutdown.exe is now captured in the log.
+           Errors now include position and stack trace in the log.
+    1.5.2  Previous version (transcript based logging).
 #>
 
 #requires -Version 5.1
@@ -31,22 +46,81 @@ param(
     [int]$RebootDelaySeconds = 60
 )
 
-$scriptVersion = '1.5.2'
+$scriptVersion = '1.6.0'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$transcriptStarted = $false
+$script:LogFile = $null
+$script:LogEncoding = New-Object System.Text.UTF8Encoding($true)
 $exitCode = 0
 
 function Write-Log {
     param(
         [Parameter(Mandatory)]
+        [AllowEmptyString()]
         [string]$Message,
 
-        [ValidateSet('INFO', 'WARNING', 'ERROR')]
+        [ValidateSet('INFO', 'WARNING', 'ERROR', 'VERBOSE')]
         [string]$Level = 'INFO'
     )
 
-    Write-Host "[$(Get-Date -Format 'HH:mm:ss')] [$Level] $Message"
+    foreach ($line in ($Message -split '\r?\n')) {
+        if ([string]::IsNullOrWhiteSpace($line)) {
+            continue
+        }
+
+        # Console / ISE output
+        Write-Host "[$(Get-Date -Format 'HH:mm:ss')] [$Level] $line"
+
+        # Log file output (written directly, independent of any transcript)
+        if ($script:LogFile) {
+            try {
+                $fileLine = '[{0}] [{1}] {2}{3}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $line, [Environment]::NewLine
+                [System.IO.File]::AppendAllText($script:LogFile, $fileLine, $script:LogEncoding)
+            }
+            catch {
+                Write-Host "[$(Get-Date -Format 'HH:mm:ss')] [WARNING] Could not write to log file: $($_.Exception.Message)"
+            }
+        }
+    }
+}
+
+function Invoke-LoggedCommand {
+    <#
+    Runs a script block, writes all streams (verbose, warning, error, debug,
+    information/Write-Host) to the console and the log file, and returns only
+    the regular output objects of the script block.
+    #>
+    param(
+        [Parameter(Mandatory)]
+        [scriptblock]$ScriptBlock
+    )
+
+    $capturedOutput = [System.Collections.Generic.List[object]]::new()
+
+    & $ScriptBlock *>&1 | ForEach-Object {
+        $record = $_
+
+        if ($record -is [System.Management.Automation.ErrorRecord]) {
+            Write-Log (($record | Out-String).Trim()) -Level ERROR
+        }
+        elseif ($record -is [System.Management.Automation.WarningRecord]) {
+            Write-Log $record.Message -Level WARNING
+        }
+        elseif ($record -is [System.Management.Automation.VerboseRecord]) {
+            Write-Log $record.Message -Level VERBOSE
+        }
+        elseif ($record -is [System.Management.Automation.DebugRecord]) {
+            Write-Log $record.Message -Level VERBOSE
+        }
+        elseif ($record -is [System.Management.Automation.InformationRecord]) {
+            Write-Log ([string]$record.MessageData)
+        }
+        else {
+            $capturedOutput.Add($record)
+        }
+    }
+
+    return $capturedOutput.ToArray()
 }
 
 try {
@@ -55,14 +129,14 @@ try {
     $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
     $logFile = Join-Path -Path $LogDirectory -ChildPath "$timestamp-WindowsUpdate.log"
     New-Item -Path $logFile -ItemType File -Force | Out-Null
-
-    Start-Transcript -LiteralPath $logFile -Append -Force | Out-Null
-    $transcriptStarted = $true
+    $script:LogFile = $logFile
 
     Write-Log "Windows Update Automation Script version: $scriptVersion"
-    Write-Log "Transcript started: $logFile"
+    Write-Log "Log file: $logFile"
+    Write-Log "Computer: $env:COMPUTERNAME"
     Write-Log "Running as: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
     Write-Log "PowerShell version: $($PSVersionTable.PSVersion)"
+    Write-Log "Host application: $($Host.Name)"
 
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -72,13 +146,15 @@ try {
         Select-Object -First 1
 
     if (-not $nuGetProvider) {
-        Install-PackageProvider `
-            -Name NuGet `
-            -MinimumVersion '2.8.5.201' `
-            -Scope AllUsers `
-            -Force `
-            -Confirm:$false `
-            -ErrorAction Stop | Out-Null
+        Invoke-LoggedCommand {
+            Install-PackageProvider `
+                -Name NuGet `
+                -MinimumVersion '2.8.5.201' `
+                -Scope AllUsers `
+                -Force `
+                -Confirm:$false `
+                -ErrorAction Stop | Out-Null
+        } | Out-Null
 
         $nuGetProvider = Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction Stop |
             Sort-Object Version -Descending |
@@ -100,6 +176,7 @@ try {
     }
 
     if ($gallery.InstallationPolicy -ne 'Trusted') {
+        Write-Log 'Setting the PSGallery installation policy to Trusted...'
         Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction Stop
     }
 
@@ -110,14 +187,17 @@ try {
         Select-Object -First 1
 
     if (-not $machineModule) {
-        Install-Module `
-            -Name PSWindowsUpdate `
-            -Repository PSGallery `
-            -Scope AllUsers `
-            -Force `
-            -AllowClobber `
-            -Confirm:$false `
-            -ErrorAction Stop
+        Write-Log 'PSWindowsUpdate not found machine-wide. Installing from PSGallery...'
+        Invoke-LoggedCommand {
+            Install-Module `
+                -Name PSWindowsUpdate `
+                -Repository PSGallery `
+                -Scope AllUsers `
+                -Force `
+                -AllowClobber `
+                -Confirm:$false `
+                -ErrorAction Stop
+        } | Out-Null
 
         $machineModule = Get-Module -Name PSWindowsUpdate -ListAvailable |
             Where-Object { $_.ModuleBase -like "$env:ProgramFiles\WindowsPowerShell\Modules\*" } |
@@ -139,53 +219,81 @@ try {
     }
 
     Write-Log 'Searching for applicable Windows and Microsoft updates...'
-    $availableUpdates = @(Get-WindowsUpdate -MicrosoftUpdate -ErrorAction Stop)
+    $availableUpdates = @(Invoke-LoggedCommand { Get-WindowsUpdate -MicrosoftUpdate -ErrorAction Stop })
 
     if ($availableUpdates.Count -eq 0) {
         Write-Log 'No applicable Windows or Microsoft updates were found.'
     }
     else {
-        Write-Log ("{0} applicable update(s) found." -f $availableUpdates.Count)
+        Write-Log ('{0} applicable update(s) found.' -f $availableUpdates.Count)
 
         foreach ($update in $availableUpdates) {
             $updateTitle = if ($update.Title) { $update.Title } else { 'Title unavailable' }
             $updateKb = if ($update.KB) { $update.KB } else { 'KB unavailable' }
-            Write-Log ("Available update: {0} - {1}" -f $updateKb, $updateTitle)
+            Write-Log ('Available update: {0} - {1}' -f $updateKb, $updateTitle)
         }
 
         Write-Log 'Starting Windows Update installation...'
-        Install-WindowsUpdate `
-            -MicrosoftUpdate `
-            -AcceptAll `
-            -Install `
-            -IgnoreReboot `
-            -Confirm:$false `
-            -Verbose `
-            -ErrorAction Stop
+        $installResults = @(Invoke-LoggedCommand {
+            Install-WindowsUpdate `
+                -MicrosoftUpdate `
+                -AcceptAll `
+                -Install `
+                -IgnoreReboot `
+                -Confirm:$false `
+                -Verbose `
+                -ErrorAction Stop
+        })
+
+        foreach ($installResult in $installResults) {
+            Write-Log ('Install result: {0} | {1} | {2} | {3}' -f
+                $installResult.Result, $installResult.KB, $installResult.Size, $installResult.Title)
+        }
 
         Write-Log 'Windows Update installation completed.'
     }
 
     Write-Log 'Checking whether Windows has a pending reboot...'
-    $rebootRequired = Get-WURebootStatus -Silent -ErrorAction Stop
+    $rebootCheck = @(Invoke-LoggedCommand { Get-WURebootStatus -Silent -ErrorAction Stop })
+    $rebootValues = @($rebootCheck | Where-Object { $_ -is [bool] })
+
+    if ($rebootValues.Count -eq 0) {
+        Write-Log 'Get-WURebootStatus did not return a True/False value; assuming no reboot is pending.' -Level WARNING
+        $rebootRequired = $false
+    }
+    else {
+        $rebootRequired = $rebootValues[-1]
+    }
 
     if ($rebootRequired) {
         $rebootScheduledFor = (Get-Date).AddSeconds($RebootDelaySeconds)
         $rebootMessage = "Windows Update Automation Script $scriptVersion completed."
 
         Write-Log 'Pending reboot status: YES.' -Level WARNING
-        Write-Log ("A reboot will be scheduled for {0} ({1} seconds from now)." -f `
+        Write-Log ('A reboot will be scheduled for {0} ({1} seconds from now).' -f
             $rebootScheduledFor.ToString('yyyy-MM-dd HH:mm:ss'), $RebootDelaySeconds) -Level WARNING
 
-        & shutdown.exe /r /t $RebootDelaySeconds /d p:2:17 /c $rebootMessage
-        $shutdownExitCode = $LASTEXITCODE
+        # Native stderr output must not be turned into a terminating error here.
+        $previousErrorAction = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $shutdownOutput = & shutdown.exe /r /t $RebootDelaySeconds /d p:2:17 /c $rebootMessage 2>&1
+            $shutdownExitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $previousErrorAction
+        }
+
+        foreach ($shutdownLine in $shutdownOutput) {
+            Write-Log ([string]$shutdownLine)
+        }
 
         if ($shutdownExitCode -ne 0) {
             Write-Log "Reboot scheduling failed. shutdown.exe exit code: $shutdownExitCode." -Level ERROR
             throw "shutdown.exe returned exit code $shutdownExitCode."
         }
 
-        Write-Log ("Reboot scheduled successfully for {0}." -f `
+        Write-Log ('Reboot scheduled successfully for {0}.' -f
             $rebootScheduledFor.ToString('yyyy-MM-dd HH:mm:ss')) -Level WARNING
     }
     else {
@@ -197,18 +305,20 @@ try {
 }
 catch {
     $exitCode = 1
-    Write-Log $_.Exception.Message -Level ERROR
-    Write-Host ($_ | Out-String)
+    $errorRecord = $_
+
+    Write-Log $errorRecord.Exception.Message -Level ERROR
+
+    if ($errorRecord.InvocationInfo -and $errorRecord.InvocationInfo.PositionMessage) {
+        Write-Log $errorRecord.InvocationInfo.PositionMessage -Level ERROR
+    }
+
+    if ($errorRecord.ScriptStackTrace) {
+        Write-Log "Stack trace: $($errorRecord.ScriptStackTrace)" -Level ERROR
+    }
 }
 finally {
-    if ($transcriptStarted) {
-        try {
-            Stop-Transcript | Out-Null
-        }
-        catch {
-            # Preserve the original script result if transcript shutdown fails.
-        }
-    }
+    Write-Log ('Script finished with exit code {0}.' -f $exitCode)
 }
 
 exit $exitCode
