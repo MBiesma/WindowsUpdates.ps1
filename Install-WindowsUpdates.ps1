@@ -73,15 +73,13 @@ try {
         '/F'
     )
 
-    $process = Start-Process `
-        -FilePath "$env:SystemRoot\System32\schtasks.exe" `
-        -ArgumentList $schtasksArguments `
-        -Wait `
-        -PassThru `
-        -NoNewWindow
+    # Invoke schtasks directly. This preserves arguments containing spaces,
+    # such as the task name "Windows Updates" and the PowerShell action.
+    & "$env:SystemRoot\System32\schtasks.exe" @schtasksArguments
+    $schtasksExitCode = $LASTEXITCODE
 
-    if ($process.ExitCode -ne 0) {
-        throw "schtasks.exe returned exit code $($process.ExitCode)."
+    if ($schtasksExitCode -ne 0) {
+        throw "schtasks.exe returned exit code $schtasksExitCode."
     }
 
     Write-Host '[4/4] Verifying installation...'
