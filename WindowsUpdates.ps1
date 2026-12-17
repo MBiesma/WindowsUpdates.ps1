@@ -16,7 +16,7 @@
     from the log file.
 
 .VERSION
-    1.6.0
+    1.6.1
 
 .AUTHOR
     Mark Biesma
@@ -25,9 +25,15 @@
     https://github.com/MBiesma/WindowsUpdates.ps1
 
 .DATE
-    2026-12-02
+    2026-12-17
 
 .NOTES
+    1.6.1  Fixed the update count and update list in the log. Output of the
+           PSWindowsUpdate cmdlets is now flattened, so 22 found updates are
+           logged as 22 updates (with KB and title) instead of 1 update
+           ("System.Object[]"). Added durations for the update search and the
+           installation, a result summary, and a log line when the
+           search/installation phase starts and ends.
     1.6.0  Replaced Start-Transcript by direct file logging so the complete run
            is logged. Output of PSWindowsUpdate, Install-Module,
            Install-PackageProvider and shutdown.exe is now captured in the log.
@@ -46,7 +52,7 @@ param(
     [int]$RebootDelaySeconds = 60
 )
 
-$scriptVersion = '1.6.0'
+$scriptVersion = '1.6.1'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $script:LogFile = $null
@@ -84,11 +90,21 @@ function Write-Log {
     }
 }
 
+function Format-Duration {
+    param(
+        [Parameter(Mandatory)]
+        [TimeSpan]$Duration
+    )
+
+    return '{0:00}:{1:00}:{2:00}' -f [int][Math]::Floor($Duration.TotalHours), $Duration.Minutes, $Duration.Seconds
+}
+
 function Invoke-LoggedCommand {
     <#
     Runs a script block, writes all streams (verbose, warning, error, debug,
     information/Write-Host) to the console and the log file, and returns only
-    the regular output objects of the script block.
+    the regular output objects of the script block. Output that arrives as an
+    array is flattened, so every returned object is one individual item.
     #>
     param(
         [Parameter(Mandatory)]
@@ -115,12 +131,39 @@ function Invoke-LoggedCommand {
         elseif ($record -is [System.Management.Automation.InformationRecord]) {
             Write-Log ([string]$record.MessageData)
         }
+        elseif (($record -is [System.Collections.IEnumerable]) -and ($record -isnot [string])) {
+            # Flatten arrays so each item is counted and logged individually.
+            foreach ($item in $record) {
+                if ($null -ne $item) {
+                    $capturedOutput.Add($item)
+                }
+            }
+        }
         else {
             $capturedOutput.Add($record)
         }
     }
 
     return $capturedOutput.ToArray()
+}
+
+function Get-UpdateProperty {
+    param(
+        [Parameter(Mandatory)]
+        $Update,
+
+        [Parameter(Mandatory)]
+        [string]$Name,
+
+        [string]$Default = 'unavailable'
+    )
+
+    $property = $Update.PSObject.Properties[$Name]
+    if ($property -and $null -ne $property.Value -and -not [string]::IsNullOrWhiteSpace([string]$property.Value)) {
+        return [string]$property.Value
+    }
+
+    return $Default
 }
 
 try {
@@ -218,8 +261,19 @@ try {
         }
     }
 
-    Write-Log 'Searching for applicable Windows and Microsoft updates...'
-    $availableUpdates = @(Invoke-LoggedCommand { Get-WindowsUpdate -MicrosoftUpdate -ErrorAction Stop })
+    # ---- Search phase -------------------------------------------------------
+    Write-Log 'Searching for applicable Windows and Microsoft updates (this can take several minutes)...'
+    $searchTimer = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $availableUpdates = @(
+        Invoke-LoggedCommand { Get-WindowsUpdate -MicrosoftUpdate -ErrorAction Stop } |
+            Where-Object {
+                $_ -and ($_.PSObject.Properties['Title'] -or $_.PSObject.Properties['KB'])
+            }
+    )
+
+    $searchTimer.Stop()
+    Write-Log ('Update search finished in {0}.' -f (Format-Duration $searchTimer.Elapsed))
 
     if ($availableUpdates.Count -eq 0) {
         Write-Log 'No applicable Windows or Microsoft updates were found.'
@@ -228,31 +282,56 @@ try {
         Write-Log ('{0} applicable update(s) found.' -f $availableUpdates.Count)
 
         foreach ($update in $availableUpdates) {
-            $updateTitle = if ($update.Title) { $update.Title } else { 'Title unavailable' }
-            $updateKb = if ($update.KB) { $update.KB } else { 'KB unavailable' }
-            Write-Log ('Available update: {0} - {1}' -f $updateKb, $updateTitle)
+            Write-Log ('Available update: {0} | {1} | {2}' -f
+                (Get-UpdateProperty -Update $update -Name 'KB' -Default 'KB unavailable'),
+                (Get-UpdateProperty -Update $update -Name 'Size' -Default 'size unavailable'),
+                (Get-UpdateProperty -Update $update -Name 'Title' -Default 'title unavailable'))
         }
 
-        Write-Log 'Starting Windows Update installation...'
-        $installResults = @(Invoke-LoggedCommand {
-            Install-WindowsUpdate `
-                -MicrosoftUpdate `
-                -AcceptAll `
-                -Install `
-                -IgnoreReboot `
-                -Confirm:$false `
-                -Verbose `
-                -ErrorAction Stop
-        })
+        # ---- Installation phase --------------------------------------------
+        Write-Log 'Starting Windows Update installation (download and install can take a long time)...'
+        $installTimer = [System.Diagnostics.Stopwatch]::StartNew()
+
+        $installResults = @(
+            Invoke-LoggedCommand {
+                Install-WindowsUpdate `
+                    -MicrosoftUpdate `
+                    -AcceptAll `
+                    -Install `
+                    -IgnoreReboot `
+                    -Confirm:$false `
+                    -Verbose `
+                    -ErrorAction Stop
+            } | Where-Object {
+                $_ -and ($_.PSObject.Properties['Result'] -or $_.PSObject.Properties['KB'] -or $_.PSObject.Properties['Title'])
+            }
+        )
+
+        $installTimer.Stop()
 
         foreach ($installResult in $installResults) {
             Write-Log ('Install result: {0} | {1} | {2} | {3}' -f
-                $installResult.Result, $installResult.KB, $installResult.Size, $installResult.Title)
+                (Get-UpdateProperty -Update $installResult -Name 'Result' -Default 'result unavailable'),
+                (Get-UpdateProperty -Update $installResult -Name 'KB' -Default 'KB unavailable'),
+                (Get-UpdateProperty -Update $installResult -Name 'Size' -Default 'size unavailable'),
+                (Get-UpdateProperty -Update $installResult -Name 'Title' -Default 'title unavailable'))
         }
 
-        Write-Log 'Windows Update installation completed.'
+        if ($installResults.Count -gt 0) {
+            $resultSummary = $installResults |
+                Group-Object -Property { Get-UpdateProperty -Update $_ -Name 'Result' -Default 'Unknown' } |
+                ForEach-Object { '{0}: {1}' -f $_.Name, $_.Count }
+
+            Write-Log ('Install result summary: {0}' -f ($resultSummary -join '; '))
+        }
+        else {
+            Write-Log 'Install-WindowsUpdate did not return individual install results.' -Level WARNING
+        }
+
+        Write-Log ('Windows Update installation completed in {0}.' -f (Format-Duration $installTimer.Elapsed))
     }
 
+    # ---- Reboot check -------------------------------------------------------
     Write-Log 'Checking whether Windows has a pending reboot...'
     $rebootCheck = @(Invoke-LoggedCommand { Get-WURebootStatus -Silent -ErrorAction Stop })
     $rebootValues = @($rebootCheck | Where-Object { $_ -is [bool] })
